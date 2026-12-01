@@ -7,6 +7,9 @@
 #include <cstring>
 #include <openvino/runtime/properties.hpp>
 
+// The environment does not set the NPU compiler type. Set by ggml_openvino_npu_build_compile_config().
+static bool npu_compiler_type_is_default = false;
+
 ov::AnyMap ggml_openvino_npu_build_compile_config(const char * cache_dir) {
     ov::AnyMap compile_config = {
         {"NPU_COMPILER_DYNAMIC_QUANTIZATION", "YES"   },
@@ -18,11 +21,11 @@ ov::AnyMap ggml_openvino_npu_build_compile_config(const char * cache_dir) {
         {"NPUW_FUNCALL_ASYNC",                "YES"   },
         {"NPUW_DQ",                           "YES"   },
         {"NPUW_DQ_FULL",                      "NO"    },
-        {"NPU_COMPILER_TYPE",                 "DRIVER"},
     };
     if (cache_dir && strlen(cache_dir) > 0) {
+        // Keep the default cache mode: CACHE_MODE=OPTIMIZE_SIZE makes the NPU plugin compile the NPUW submodels with
+        // weights separation, which fails for them.
         compile_config["NPUW_CACHE_DIR"] = cache_dir;
-        compile_config.insert(ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE));
     }
     // Copy an optional string env var into the compile config only when it is set and non-empty.
     auto set_compile_option_from_env = [&](const char * env_var, const char * config_key) {
@@ -36,7 +39,7 @@ ov::AnyMap ggml_openvino_npu_build_compile_config(const char * cache_dir) {
     // PLUGIN | DRIVER | PREFER_PLUGIN. The in-plugin compiler and the driver compiler
     // can differ substantially in generated code quality for the same op. On the Intel
     // NPU the driver compiler emits markedly faster prefill kernels (~1940 vs ~1540 t/s
-    // pp1024 on phi-4-mini), matching OpenVINO GenAI, so default to DRIVER above.
+    // pp1024 on phi-4-mini), matching OpenVINO GenAI, so default to DRIVER below.
     set_compile_option_from_env("GGML_OPENVINO_NPU_COMPILER_TYPE", "NPU_COMPILER_TYPE");
     // NPUW_FUNCALL_FOR_ALL=YES hangs the NPU (device lost via TDR) for context
     // lengths >= ~786 on the 2026.3 in-plugin compiler. Allow turning it off.
@@ -55,25 +58,53 @@ ov::AnyMap ggml_openvino_npu_build_compile_config(const char * cache_dir) {
     set_compile_option_from_env("GGML_OPENVINO_NPUW_DUMP_IO", "NPUW_DUMP_IO");
     // Comma-separated KEY=VALUE pairs appended last, so they override anything above.
     // Escape hatch for bisecting plugin options without a rebuild.
-    const char * extra_config = ggml_openvino_getenv_str("GGML_OPENVINO_NPU_CONFIG");
-    if (extra_config && strlen(extra_config) > 0) {
-        std::string spec(extra_config);
-        size_t pos = 0;
-        while (pos < spec.size()) {
-            size_t comma = spec.find(',', pos);
-            if (comma == std::string::npos) {
-                comma = spec.size();
-            }
-            const std::string pair = spec.substr(pos, comma - pos);
-            const size_t eq = pair.find('=');
-            if (eq != std::string::npos && eq > 0) {
-                compile_config[pair.substr(0, eq)] = pair.substr(eq + 1);
-                GGML_LOG_INFO("GGML OpenVINO: NPU config override %s\n", pair.c_str());
-            }
-            pos = comma + 1;
-        }
+    ggml_openvino_apply_config_overrides(compile_config, ggml_openvino_getenv_str("GGML_OPENVINO_NPU_CONFIG"), "NPU");
+    npu_compiler_type_is_default = compile_config.find("NPU_COMPILER_TYPE") == compile_config.end();
+    if (npu_compiler_type_is_default) {
+        compile_config["NPU_COMPILER_TYPE"] = "DRIVER";
     }
     return compile_config;
+}
+
+bool ggml_openvino_npu_gdn_uses_plugin_compiler() {
+    return ggml_openvino_is_npu() && npu_compiler_type_is_default;
+}
+
+ov::AnyMap ggml_openvino_npu_gdn_config(const ov::AnyMap & base) {
+    ov::AnyMap gdn_config = base;
+    if (ggml_openvino_npu_gdn_uses_plugin_compiler()) {
+        gdn_config["NPU_COMPILER_TYPE"] = "PLUGIN";
+    }
+    return gdn_config;
+}
+
+ov::AnyMap ggml_openvino_npu_moe_config(const ov::AnyMap & base) {
+    ov::AnyMap moe_config = base;
+    // Same properties as the HOST_ROUTED hint of the NPUW LLM pipeline (apply_moe_config)
+    moe_config.insert({"NPUW_ONLINE_PIPELINE", "REP"});
+    moe_config.insert({"NPUW_ONLINE_KEEP_BLOCK_SIZE", "4"});
+    moe_config.insert({"NPUW_UNFOLD_IREQS", "NO"});
+    // NPUW keeps a pool of 8 infer requests per MoE layer for decode, caching the requests bound to a set of
+    // experts. Each one holds NPU memory: with 40 MoE layers (Qwen3.6-35B-A3B) the pool fills the 18 GB the NPU can
+    // address on a 32 GB system and the load hangs. A cache hit needs the same experts as an earlier token, which is
+    // rare with 256 experts, so the pool is off by default.
+    moe_config.insert({"NPUW_MOE_POOL_SIZE", "0"});
+    // Prefill runs the routed experts in chunks of tokens. By default NPUW compiles 8 chunk sizes (16 to 512); a
+    // 128-token chunk gives each of 256 experts about 4 tokens, so one small size is enough.
+    moe_config.insert({"NPUW_MOE_TOKEN_CHUNK_SIZE", "16"});
+    // tags are appended to the ones that are set
+    auto append_tag = [&](const char * key, const std::string & tag) {
+        auto it = moe_config.find(key);
+        const std::string current = it == moe_config.end() ? "" : it->second.as<std::string>();
+        if (current.empty()) {
+            moe_config[key] = tag;
+        } else if (("," + current + ",").find("," + tag + ",") == std::string::npos) {
+            moe_config[key] = current + "," + tag;
+        }
+    };
+    append_tag("NPUW_ONLINE_KEEP_BLOCKS_TAGGED", "expert");
+    append_tag("NPUW_ONLINE_ISOLATE", "MOE");
+    return moe_config;
 }
 
 ov::AnyMap ggml_openvino_npu_without_npuw(const ov::AnyMap & config) {
@@ -92,7 +123,12 @@ ov::AnyMap ggml_openvino_npu_prefill_config(const ov::AnyMap & base, const GgmlO
     if (ggml_openvino_npu_hfa_prefill_enabled()) {
         prefill_config["NPUW_ATTN_HISTORY_SIZE_INPUT"] = decoder.get_hfa_history_input_name();
         prefill_config["NPUW_ONLINE_PIPELINE"] = "REP";
-        prefill_config["NPUW_ONLINE_ISOLATE"] = "ATTN";
+        // keep the tags of a MoE graph
+        const auto isolate = prefill_config.find("NPUW_ONLINE_ISOLATE");
+        prefill_config["NPUW_ONLINE_ISOLATE"] =
+            isolate != prefill_config.end() && !isolate->second.as<std::string>().empty() ?
+                "ATTN," + isolate->second.as<std::string>() :
+                std::string("ATTN");
         prefill_config["NPUW_ONLINE_KEEP_BLOCK_SIZE"] = "4";
         prefill_config["NPUW_UNFOLD_IREQS"] = "NO";
         prefill_config["NPUW_ATTN"] = "HFA";

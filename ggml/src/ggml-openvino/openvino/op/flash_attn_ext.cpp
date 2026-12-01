@@ -110,8 +110,11 @@ static ov::Output<ov::Node> reshape_flat_kv(const ov::Output<ov::Node> & kv_flat
 }
 
 OutputVector translate_flash_attn_ext(const NodeContext & context) {
-    num_inputs_check(context, 3, 4);
-    const bool has_mask = context.get_input_size() == 4;
+    num_inputs_check(context, 3, 5);
+    // Inputs are q, k, v, then the optional mask and sinks; supports_op rejects sinks without a mask
+    const bool has_mask = context.get_input_size() >= 4;
+    const bool has_sink = context.get_input_size() == 5;
+
     auto q_f32 = context.get_input(0);
     auto k = context.get_input(1);
     auto v = context.get_input(2);
@@ -136,7 +139,6 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
 
     float * params = reinterpret_cast<float *>(context.get_output_op_params());
     float scale = params[0];
-    // float max_bias      = params[1];
     const float logit_softcap = params[2];
 
     auto q = std::make_shared<ov::op::v0::Convert>(q_f32, ov::element::f16);
@@ -144,25 +146,27 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
 
     ov::Output<ov::Node> res;
 
-    // For stateful
     ov::Output<ov::Node> mask;
     if (has_mask) {
-        mask = context.get_input(3);
-        std::string mask_name = "KQ_mask_sliced";
-        if (context.get_input_names()[3].find("swa") != std::string::npos) {
-            mask_name = "KQ_mask_swa_sliced";
-        }
-        if (context.has_input(mask_name)) {
-            mask = context.get_input(mask_name);
-        }
+        mask = get_kq_mask_input(context, 3);
         if (mask.get_element_type() != ov::element::f16) {
             mask = std::make_shared<ov::op::v0::Convert>(mask, ov::element::f16);
         }
     }
 
-    //auto tile_kv = [&](int64_t num_heads, int64_t num_heads_kv, int64_t head_size, ov::Output<Node> kv) {
-    //    int64_t factor = num_heads / num_heads_kv;
-    //    if (factor > 1 && num_heads_kv > 1) {
+    ov::Output<ov::Node> sink;
+    if (has_sink) {
+        sink = context.get_input(4);
+        if (sink.get_element_type() != q->get_element_type()) {
+            sink = std::make_shared<ov::op::v0::Convert>(sink, q->get_element_type());
+        }
+        sink = std::make_shared<ov::op::v1::Reshape>(
+            sink,
+            ov::op::v0::Constant::create(ov::element::i64, {4},
+                                         std::vector<int64_t>{1, context.get_input_shape(0)[1].get_length(), 1, 1}),
+            false);
+    }
+
     auto q_shape = context.get_input_shape(0).to_shape();
     auto k_shape = context.get_input_shape(1).to_shape();
     auto v_shape = context.get_input_shape(2).to_shape();
@@ -174,19 +178,15 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
     // Manual GQA attention: enabled by default on GPU in stateless mode.
     // Set GGML_OPENVINO_MANUAL_GQA_ATTN to a positive value (e.g. 1) to force-enable,
     // or to 0 to force-disable. Unset falls back to the device-based default.
-    static const bool manual_gqa_enabled = []() {
-        const char * env = ggml_openvino_getenv_str("GGML_OPENVINO_MANUAL_GQA_ATTN");
-        if (env != nullptr) {
-            return ggml_openvino_getenv_int("GGML_OPENVINO_MANUAL_GQA_ATTN") > 0;
-        }
-        return ggml_openvino_is_gpu();
-    }();
+    static const bool manual_gqa_enabled = ggml_openvino_manual_gqa_enabled();
     // The manual path reshapes Q, K, V and the output with one head size; models whose K/V head sizes differ
     // from Q's (e.g. MLA) take the SDPA path.
     const bool same_head_size = k_shape[3] == q_shape[3] && v_shape[3] == q_shape[3];
     // SDPA has no logit soft-capping (gemma-2), so soft-capped attention always takes the manual path, also in
-    // stateful execution
+    // stateful execution. Only SDPA applies sinks, so attention with sinks never takes the manual path
+    // (supports_op rejects sinks with soft-capping)
     const bool use_manual_gqa_attention =
+        !has_sink &&
         (logit_softcap != 0.0f || (manual_gqa_enabled && factor > 1 && num_heads_kv > 1 && !context.is_stateful())) &&
         same_head_size;
     FRONT_END_OP_CONVERSION_CHECK(logit_softcap == 0.0f || use_manual_gqa_attention,
@@ -261,7 +261,7 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
     // Default path: explicit Broadcast → SDPA. Kept as the fallback because
     // (a) it goes through the GPU plugin's micro-SDPA fast path (FlashAttention
     // tiles via DPAS), and (b) the manual path above is still being validated.
-    auto tile_kv = [&](int64_t n_heads, int64_t n_heads_kv, int64_t hs, ov::Output<Node> kv) {
+    auto tile_kv = [&](int64_t n_heads, int64_t n_heads_kv, int64_t hs, ov::Output<Node> kv, bool transposed = false) {
         int64_t f = n_heads / n_heads_kv;
         if (f > 1 && n_heads_kv > 1) {
             ov::Output<ov::Node> kv_broadcast_shape;
@@ -272,11 +272,9 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
 
             kv_broadcast_shape = ov::op::v0::Constant::create(ov::element::i64, {5},
                                                               {(int64_t) 1, (int64_t) 1, f, (int64_t) 1, (int64_t) 1});
-            new_kv_shape =
-                ov::op::v0::Constant::create(ov::element::i64, {4}, {(int64_t) 0, n_heads, (int64_t) -1, hs});
-            //    ov::element::i64, {5}, {(int64_t) 1, (int64_t) 1, factor, (int64_t) 1, (int64_t) 1});
-            //new_kv_shape =
-            //    ov::op::v0::Constant::create(ov::element::i64, {4}, {(int64_t) 0, num_heads, (int64_t) -1, head_size});
+            new_kv_shape = ov::op::v0::Constant::create(
+                ov::element::i64, {4},
+                transposed ? std::vector<int64_t>{0, n_heads, hs, -1} : std::vector<int64_t>{0, n_heads, -1, hs});
 
             kv = std::make_shared<ov::op::v3::Broadcast>(kv_unsqueezed, kv_broadcast_shape,
                                                          ov::op::BroadcastType::BIDIRECTIONAL);
@@ -285,8 +283,13 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
         return kv;
     };
 
-    const bool use_hfa_gate = ggml_openvino_npu_hfa_prefill_enabled() && context.is_static() &&
-                              context.is_prefill() && has_mask;
+    // Transposed V cache [1, heads, head_size, rows] (GenAI's NPUW_LLM_OPTIMIZE_V_TENSORS layout).
+    const bool v_transposed = ggml_openvino_npu_kv_head_major_enabled() && context.is_static() &&
+                              context.get_input_names()[2].find("cache_v_l") != std::string::npos;
+
+    // the HFA prefill path has no sinks, and attends the rows of a whole chunk (not those of gemma-4's KV-shared layers)
+    const bool use_hfa_gate = ggml_openvino_npu_hfa_prefill_enabled() && context.is_static() && context.is_prefill() &&
+                              has_mask && !has_sink && !is_pruned_mask_name(context.get_input_names()[3]);
     if (use_hfa_gate) {
         const int layer = extract_layer(context.get_input_names()[1]);
         auto past_k = context.get_input("ggml_hfa_past_cache_k_l" + std::to_string(layer));
@@ -294,20 +297,40 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
         auto hfa_mask = context.get_input("ggml_hfa_mask");
         auto present_k_updates = find_scatter_updates(k_cache);
         auto present_v_updates = find_scatter_updates(v_cache);
+        if (!present_v_updates && v_transposed) {
+            // Transposed V prefill outputs the chunk rows themselves (see set_rows); the window Slice wraps them.
+            ov::Output<ov::Node> rows = v_cache;
+            while (auto slice = ov::as_type_ptr<ov::op::v8::Slice>(rows.get_node_shared_ptr())) {
+                rows = slice->input_value(0);
+            }
+            present_v_updates = rows;
+        }
         OPENVINO_ASSERT(present_k_updates.has_value() && present_v_updates.has_value(),
                         "HFA prefill requires ScatterUpdate-backed K/V cache inputs");
-        auto present_k = reshape_present_kv(*present_k_updates, num_heads_kv, head_size);
-        auto present_v = reshape_present_kv(*present_v_updates, num_heads_kv, head_size);
-        k = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{past_k, present_k}, 2);
-        v = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{past_v, present_v}, 2);
+        if (ggml_openvino_npu_kv_head_major_enabled()) {
+            // Head-major cache: past and the new rows are already [1, heads, rows, head_size]
+            // (V: [1, heads, head_size, rows] when transposed).
+            k = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{past_k, *present_k_updates}, 2);
+            v = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{past_v, *present_v_updates},
+                                                     v_transposed ? 3 : 2);
+        } else {
+            auto present_k = reshape_present_kv(*present_k_updates, num_heads_kv, head_size);
+            auto present_v = reshape_present_kv(*present_v_updates, num_heads_kv, head_size);
+            // Past K/V come in ggml cache layout [1, past, heads, head_size]; NPUW HFA reads tiles from it directly.
+            auto to_bhsd = ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
+            k = std::make_shared<ov::op::v0::Concat>(
+                ov::OutputVector{std::make_shared<ov::op::v1::Transpose>(past_k, to_bhsd), present_k}, 2);
+            v = std::make_shared<ov::op::v0::Concat>(
+                ov::OutputVector{std::make_shared<ov::op::v1::Transpose>(past_v, to_bhsd), present_v}, 2);
+        }
         k = tile_kv(num_heads, num_heads_kv, head_size, k);
-        v = tile_kv(num_heads, num_heads_kv, head_size, v);
+        v = tile_kv(num_heads, num_heads_kv, head_size, v, v_transposed);
 
         auto q_scaled = std::make_shared<ov::op::v1::Multiply>(q, scale_node);
         auto scores = std::make_shared<ov::op::v0::MatMul>(q_scaled, k, false, true);
         auto masked_scores = std::make_shared<ov::op::v1::Add>(scores, hfa_mask);
         auto probs = std::make_shared<ov::op::v8::Softmax>(masked_scores, -1);
-        auto attended = std::make_shared<ov::op::v0::MatMul>(probs, v);
+        auto attended = std::make_shared<ov::op::v0::MatMul>(probs, v, false, v_transposed);
         auto transposed = std::make_shared<ov::op::v1::Transpose>(
             attended, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
         auto output_shape = ov::op::v0::Constant::create(
@@ -320,12 +343,41 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
         return rename_outputs_with_suffix({res}, context.get_name());
     }
 
-    //auto q_shape = context.get_input_shape(0).to_shape();
-    //auto k_shape = context.get_input_shape(1).to_shape();
-    //k = tile_kv(q_shape[1], k_shape[1], q_shape[3], k);
-    //v = tile_kv(q_shape[1], k_shape[1], q_shape[3], v);
     k = tile_kv(num_heads, num_heads_kv, head_size, k);
-    v = tile_kv(num_heads, num_heads_kv, head_size, v);
+    v = tile_kv(num_heads, num_heads_kv, head_size, v, v_transposed);
+
+    // The NPU 4000 compiler (Lunar Lake) computes ScaledDotProductAttention wrongly when K has one KV head and is
+    // square, that is when the attended rows equal the head size (gemma-4 E2B: 512 rows with its 512-wide
+    // full-attention heads, 256 rows with its 256-wide sliding-window heads). The same attention as separate MatMuls
+    // is correct there. Remove when the NPU compiler computes the op correctly for this shape.
+    const auto k_dims = k.get_partial_shape();
+    const bool npu_square_k = ggml_openvino_npu_is_4000() && !has_sink && num_heads_kv == 1 &&
+                              k_dims.rank().is_static() && k_dims.size() == 4 && k_dims[2].is_static() &&
+                              k_dims[3].is_static() && k_dims[2].get_length() == k_dims[3].get_length();
+
+    if (v_transposed || npu_square_k) {
+        // The attention as separate ops. SDPA has no transposed-V form: as GenAI does, that case uses
+        // MatMul(probs, V^T, transpose_b).
+        auto q_scaled = std::make_shared<ov::op::v1::Multiply>(q, scale_node);
+        ov::Output<ov::Node> scores = std::make_shared<ov::op::v0::MatMul>(q_scaled, k, false, true);
+        if (has_mask) {
+            scores = std::make_shared<ov::op::v1::Add>(scores, mask);
+        }
+        auto probs = std::make_shared<ov::op::v8::Softmax>(scores, -1);
+        auto attended = std::make_shared<ov::op::v0::MatMul>(probs, v, false, v_transposed);
+        res = std::make_shared<ov::op::v1::Transpose>(
+            attended, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
+        res = std::make_shared<ov::op::v0::Convert>(res, ov::element::f32);
+        return rename_outputs_with_suffix({res}, context.get_name());
+    }
+
+    // With n_seq_active read from the mask shape, the GPU plugin knows Q's head size and uses its fused SDPA kernel.
+    // That kernel works on blocks of keys: a block fully masked with -inf for a row gives exp(-inf - -inf) = NaN,
+    // which spreads to the row's result, so mask with a large finite value instead
+    if (has_mask && ggml_openvino_is_gpu() && !context.is_stateful() && ggml_openvino_shape_from_mask_enabled()) {
+        mask = std::make_shared<ov::op::v1::Maximum>(
+            mask, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, std::vector<float>{-30000.0f}));
+    }
 
     // With n_seq_active read from the mask shape, the GPU plugin knows Q's head size and uses its fused SDPA kernel.
     // That kernel works on blocks of keys: a block fully masked with -inf for a row gives exp(-inf - -inf) = NaN,
@@ -336,12 +388,18 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
     }
 
     constexpr auto causal = false;
-    if (has_mask) {
+    if (has_mask && has_sink) {
+        auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, k, v, mask, scale_node, sink, causal);
+        res = std::make_shared<ov::op::v1::Transpose>(
+            sdpa, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
+    } else if (has_mask) {
         auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, k, v, mask, scale_node, causal);
         res = std::make_shared<ov::op::v1::Transpose>(
             sdpa, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
     } else {
-        auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, k, v, scale_node, causal);
+        // SDPA's fourth input is a mask; use a neutral mask to pass the requested scale as input five.
+        auto neutral_mask = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {0.0f});
+        auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, k, v, neutral_mask, scale_node, causal);
         res = std::make_shared<ov::op::v1::Transpose>(
             sdpa, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
     }
